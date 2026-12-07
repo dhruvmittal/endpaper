@@ -40,6 +40,7 @@ if (BUILD_TUI)
     find_package(ftxui QUIET)
     if(NOT ftxui_FOUND)
         include(FetchContent)
+        set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
         FetchContent_Declare(
           ftxui
           GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI
