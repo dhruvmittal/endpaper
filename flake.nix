@@ -41,8 +41,7 @@
             nativeBuildInputs = [
               pkgs.cmake
               pkgs.pkg-config
-              pkgs.makeWrapper
-              pkgs.qt6.wrapQtAppsHook
+              kde.wrapQtAppsHook
               kde.extra-cmake-modules
             ];
 
@@ -73,25 +72,15 @@
               "-DBUILD_GUI=${if withGui then "ON" else "OFF"}"
             ];
 
-            dontWrapQtApps = true;
-
-            postInstall = ''
-              # Wrap TUI if built
-              if [ -f $out/bin/endpaper ]; then
-                wrapProgram $out/bin/endpaper \
-                  --prefix QT_PLUGIN_PATH : "${kde.qtbase}/lib/qt-6/plugins"
-              fi
-
-              # Wrap GUI if built
-              if [ -f $out/bin/endpaper-qt ]; then
-                wrapProgram $out/bin/endpaper-qt \
-                  --prefix QT_PLUGIN_PATH : "${kde.qtbase}/lib/qt-6/plugins" \
-                  --prefix QT_PLUGIN_PATH : "${kde.plasma-integration}/lib/qt-6/plugins" \
-                  --prefix QT_PLUGIN_PATH : "${kde.breeze}/lib/qt-6/plugins" \
-                  --prefix XDG_DATA_DIRS : "${pkgs.kdePackages.breeze-icons}/share" \
-                  --prefix XDG_DATA_DIRS : "$out/share" \
+            preFixup = ''
+              qtWrapperArgs=(
+                --unset QT_PLUGIN_PATH
+                ${pkgs.lib.optionalString withGui ''
+                  --prefix XDG_DATA_DIRS : "${kde.breeze-icons}/share"
                   --set QT_QPA_PLATFORMTHEME "kde"
-              fi
+                ''}
+                "''${qtWrapperArgs[@]}"
+              )
             '';
           };
       in
@@ -146,7 +135,7 @@
             pkgs.clang-tools
           ];
 
-          QT_PLUGIN_PATH = pkgs.lib.makeSearchPath "lib/qt-6/plugins" (with kde; [ qtbase akonadi-mime plasma-integration breeze ]);
+          QT_PLUGIN_PATH = pkgs.lib.makeSearchPath "lib/qt-6/plugins" (with kde; [ qtbase qtsvg kiconthemes akonadi-mime plasma-integration breeze ]);
           XDG_DATA_DIRS = pkgs.lib.makeSearchPath "share" (with kde; [ breeze-icons ]);
           QT_QPA_PLATFORMTHEME = "kde";
 
