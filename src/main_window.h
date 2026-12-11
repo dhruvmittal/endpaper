@@ -12,7 +12,9 @@
 #include <QSortFilterProxyModel>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -20,6 +22,7 @@
 class QAction;
 class QButtonGroup;
 class QCheckBox;
+class QCloseEvent;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -156,6 +159,9 @@ public:
     [[nodiscard]] QWidget* queuePane() const { return m_queuePane; }
     [[nodiscard]] QLabel* articleEmptyLabel() const { return m_articleEmptyLabel; }
     [[nodiscard]] QLabel* chapterEmptyLabel() const { return m_chapterEmptyLabel; }
+    [[nodiscard]] QLabel* mfEmptyLabel() const { return m_mfEmptyLabel; }
+    [[nodiscard]] QLabel* rssEmptyLabel() const { return m_rssEmptyLabel; }
+    [[nodiscard]] QToolButton* cancelButton() const { return m_cancelBtn; }
 
     void setActiveSource(int index);
     void reloadKMailFolders();
@@ -172,6 +178,7 @@ public:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void changeEvent(QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
 
 private slots:
     void createBookInteractive();
@@ -190,13 +197,16 @@ private slots:
 
     void stageSelectedOrHighlighted();
     void onArticleDoubleClicked(const QModelIndex& proxyIndex);
+    void showArticleContextMenu(const QPoint& pos);
     void updateStageButtonLabel();
 
+    void showChapterContextMenu(const QPoint& pos);
     void clearAllChaptersInteractive();
     void syncDraggedChapterOrder();
     void updateOutputPlaceholder();
     void browseBuildOutputFolder();
     void buildEpubAction();
+    void cancelActiveOperation();
 
 private:
     void setupUi();
@@ -207,7 +217,12 @@ private:
     QWidget* buildQueuePane();
     void setupShortcuts();
     void setQueueVisible(bool visible);
+    void restoreUiState();
+    void saveUiState();
+    void showShortcutsDialog();
     void showAboutDialog();
+    std::shared_ptr<std::atomic<bool>> beginOperationCancelToken();
+    [[nodiscard]] std::vector<int> selectedChapterRows() const;
     void loadCachedMetadata();
     void setFolders(std::vector<FolderInfo> folders);
     void rebuildKMailFolderTree();
@@ -257,7 +272,10 @@ private:
     bool m_minifluxAutoFetched = false;
     bool m_rebuildingChapters = false;
     bool m_rebuildingFolders = false;
+    bool m_restoringUiState = false;
     QTimer* m_dragSyncTimer = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_opCancel;
+    QString m_lastBuiltOutputDir;
 
     int m_activeSource = 0; // 0 = KMail, 1 = Miniflux, 2 = RSS
     int64_t m_selectedBookId = -1;
@@ -307,6 +325,7 @@ private:
     QAction* m_actChClear = nullptr;
     QAction* m_actDelBook = nullptr;
     QAction* m_actSettings = nullptr;
+    QAction* m_actShortcuts = nullptr;
     QAction* m_actAbout = nullptr;
 
     // Central splitter & Left sources pane
@@ -319,7 +338,9 @@ private:
     QLabel* m_kmailEmptyLabel = nullptr;
     QLabel* m_akonadiStatusLabel = nullptr;
     QListWidget* m_mfCategoryList = nullptr;
+    QLabel* m_mfEmptyLabel = nullptr;
     QListWidget* m_rssFeedList = nullptr;
+    QLabel* m_rssEmptyLabel = nullptr;
     QWidget* m_rssAddWidget = nullptr;
     QLineEdit* m_rssTitleEdit = nullptr;
     QLineEdit* m_rssUrlEdit = nullptr;
@@ -364,7 +385,9 @@ private:
 
     // Bottom status bar
     QLabel* m_statusLabel = nullptr;
+    QToolButton* m_openOutputBtn = nullptr;
     QProgressBar* m_busyBar = nullptr;
+    QToolButton* m_cancelBtn = nullptr;
 };
 
 } // namespace endpaper

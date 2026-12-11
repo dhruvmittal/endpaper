@@ -1,6 +1,7 @@
 #pragma once
 
 #include "akonadi_fetcher.h"
+#include "build_pipeline.h"
 #include "config.h"
 #include "database.h"
 
@@ -11,6 +12,7 @@
 class QCheckBox;
 class QLabel;
 class QLineEdit;
+class QPushButton;
 class QSpinBox;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -56,12 +58,14 @@ public:
                    AkonadiFetcher& fetcher,
                    const std::vector<FolderInfo>& folders,
                    QWidget* parent = nullptr);
+    ~SettingsDialog() override;
 
     [[nodiscard]] bool akonadiAvailable() const { return m_akonadiAvailable; }
     [[nodiscard]] bool foldersChanged() const { return m_foldersChanged; }
 
 private slots:
     void browseDefaultFolder();
+    void testMinifluxConnection();
     void refreshAkonadiStatus();
     void manageKMailFolders();
     void saveAndAccept();
@@ -69,16 +73,20 @@ private slots:
 private:
     void updateAkonadiLabel();
     void updateFolderCountLabel();
+    void updateStubControlsEnabled(bool enabled);
 
     Config& m_config;
     Database& m_db;
     AkonadiFetcher& m_fetcher;
     const std::vector<FolderInfo>& m_folders;
+    WorkerPool m_workers;
     bool m_akonadiAvailable = false;
     bool m_foldersChanged = false;
 
     QLineEdit* m_mfUrlEdit = nullptr;
     QLineEdit* m_mfTokenEdit = nullptr;
+    QPushButton* m_testMfBtn = nullptr;
+    QLabel* m_mfTestLabel = nullptr;
 
     QLineEdit* m_authorEdit = nullptr;
     QLineEdit* m_publisherEdit = nullptr;
@@ -91,7 +99,9 @@ private:
     QCheckBox* m_cacheMetadataCheck = nullptr;
     QCheckBox* m_rememberStateCheck = nullptr;
     QCheckBox* m_resolveStubsCheck = nullptr;
+    QLabel* m_stubThresholdLabel = nullptr;
     QSpinBox* m_stubThresholdSpin = nullptr;
+    QLabel* m_requestDelayLabel = nullptr;
     QSpinBox* m_requestDelaySpin = nullptr;
 
     QLabel* m_akonadiLabel = nullptr;

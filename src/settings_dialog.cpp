@@ -1,4 +1,5 @@
 #include "settings_dialog.h"
+#include "miniflux_fetcher.h"
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -11,14 +12,17 @@
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMetaObject>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <exception>
 #include <unordered_map>
 
 namespace endpaper {
@@ -82,7 +86,7 @@ FolderVisibilityDialog::FolderVisibilityDialog(Database& db,
 
     auto* quickRow = new QHBoxLayout();
     auto* showAllBtn = new QPushButton("Show &All", this);
-    auto* hideAllBtn = new QPushButton("Hide &All", this);
+    auto* hideAllBtn = new QPushButton("&Hide All", this);
     auto* hideSystemBtn = new QPushButton("Hide &System Folders", this);
     hideSystemBtn->setToolTip("Uncheck Trash, Sent, Drafts, Outbox, Templates, and Junk folders");
     connect(showAllBtn, &QPushButton::clicked, this, &FolderVisibilityDialog::showAll);
@@ -287,6 +291,17 @@ SettingsDialog::SettingsDialog(Config& config,
     tokenRow->addWidget(toggleTokenBtn);
     mfForm->addRow("API token:", tokenRow);
 
+    auto* testRow = new QHBoxLayout();
+    testRow->setContentsMargins(0, 0, 0, 0);
+    m_testMfBtn = new QPushButton("&Test Connection", this);
+    m_testMfBtn->setIcon(QIcon::fromTheme("network-connect"));
+    m_mfTestLabel = new QLabel(this);
+    m_mfTestLabel->setWordWrap(true);
+    connect(m_testMfBtn, &QPushButton::clicked, this, &SettingsDialog::testMinifluxConnection);
+    testRow->addWidget(m_testMfBtn);
+    testRow->addWidget(m_mfTestLabel, 1);
+    mfForm->addRow("", testRow);
+
     rootLayout->addWidget(mfGroup);
 
     // ── Defaults ─────────────────────────────────────────────────────────
@@ -350,23 +365,29 @@ SettingsDialog::SettingsDialog(Config& config,
     behaviorLayout->addLayout(checksGrid);
 
     auto* fetchRow = new QHBoxLayout();
+    m_stubThresholdLabel = new QLabel("Stub min chars:", this);
     m_stubThresholdSpin = new QSpinBox(this);
     m_stubThresholdSpin->setRange(0, 1000000);
     m_stubThresholdSpin->setSingleStep(100);
     m_stubThresholdSpin->setValue(std::clamp(m_config.get_int("fetching", "stub_char_threshold", 1000), 0, 1000000));
 
+    m_requestDelayLabel = new QLabel("Request delay (ms):", this);
     m_requestDelaySpin = new QSpinBox(this);
     m_requestDelaySpin->setRange(0, 60000);
     m_requestDelaySpin->setSingleStep(100);
     m_requestDelaySpin->setValue(std::clamp(m_config.get_int("fetching", "request_delay_ms", 1000), 0, 60000));
 
-    fetchRow->addWidget(new QLabel("Stub min chars:", this));
+    fetchRow->addWidget(m_stubThresholdLabel);
     fetchRow->addWidget(m_stubThresholdSpin);
     fetchRow->addSpacing(12);
-    fetchRow->addWidget(new QLabel("Request delay (ms):", this));
+    fetchRow->addWidget(m_requestDelayLabel);
     fetchRow->addWidget(m_requestDelaySpin);
     fetchRow->addStretch();
     behaviorLayout->addLayout(fetchRow);
+
+    connect(m_resolveStubsCheck, &QCheckBox::toggled,
+            this, &SettingsDialog::updateStubControlsEnabled);
+    updateStubControlsEnabled(m_resolveStubsCheck->isChecked());
 
     rootLayout->addWidget(behaviorGroup);
 
@@ -413,12 +434,79 @@ SettingsDialog::SettingsDialog(Config& config,
     rootLayout->addWidget(buttonBox);
 }
 
+SettingsDialog::~SettingsDialog() {
+    m_workers.stop_and_join();
+}
+
+void SettingsDialog::updateStubControlsEnabled(bool enabled) {
+    if (m_stubThresholdLabel) m_stubThresholdLabel->setEnabled(enabled);
+    if (m_stubThresholdSpin) m_stubThresholdSpin->setEnabled(enabled);
+    if (m_requestDelayLabel) m_requestDelayLabel->setEnabled(enabled);
+    if (m_requestDelaySpin) m_requestDelaySpin->setEnabled(enabled);
+}
+
 void SettingsDialog::browseDefaultFolder() {
     QString initial = m_defaultFolderEdit->text().trimmed();
+    if (initial.isEmpty()) {
+        initial = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    }
     QString chosen = QFileDialog::getExistingDirectory(this, "Select Default Output Folder", initial);
     if (!chosen.isEmpty()) {
         m_defaultFolderEdit->setText(chosen);
     }
+}
+
+void SettingsDialog::testMinifluxConnection() {
+    QString url = m_mfUrlEdit->text().trimmed();
+    QString token = m_mfTokenEdit->text().trimmed();
+    bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const QString errStyle = dark ? QStringLiteral("color: #ff8a80;")
+                                  : QStringLiteral("color: #b3261e;");
+    const QString okStyle = dark ? QStringLiteral("color: #7bd88f;")
+                                 : QStringLiteral("color: #1b6e3c;");
+
+    if (url.isEmpty() || token.isEmpty()) {
+        m_mfTestLabel->setStyleSheet(errStyle);
+        m_mfTestLabel->setText("Enter Server URL and API token first.");
+        return;
+    }
+
+    m_testMfBtn->setEnabled(false);
+    m_mfTestLabel->setStyleSheet(QString());
+    m_mfTestLabel->setText("Testing…");
+
+    m_workers.launch([this, url = url.toStdString(), token = token.toStdString(), errStyle, okStyle]() {
+        try {
+            MinifluxFetcher mf;
+            mf.set_credentials(url, token);
+            auto cats = mf.fetch_categories(m_workers.stop_flag()).get();
+            if (m_workers.is_shutting_down()) return;
+            size_t count = cats.size();
+            QMetaObject::invokeMethod(this, [this, count, okStyle]() {
+                if (m_workers.is_shutting_down()) return;
+                m_mfTestLabel->setStyleSheet(okStyle);
+                m_mfTestLabel->setText(QString("Connected (%1 categories)").arg(count));
+                m_testMfBtn->setEnabled(true);
+            }, Qt::QueuedConnection);
+        } catch (const std::exception& e) {
+            if (m_workers.is_shutting_down()) return;
+            QString msg = QString::fromStdString(e.what());
+            QMetaObject::invokeMethod(this, [this, msg, errStyle]() {
+                if (m_workers.is_shutting_down()) return;
+                m_mfTestLabel->setStyleSheet(errStyle);
+                m_mfTestLabel->setText(QString("Failed: %1").arg(msg));
+                m_testMfBtn->setEnabled(true);
+            }, Qt::QueuedConnection);
+        } catch (...) {
+            if (m_workers.is_shutting_down()) return;
+            QMetaObject::invokeMethod(this, [this, errStyle]() {
+                if (m_workers.is_shutting_down()) return;
+                m_mfTestLabel->setStyleSheet(errStyle);
+                m_mfTestLabel->setText("Connection failed.");
+                m_testMfBtn->setEnabled(true);
+            }, Qt::QueuedConnection);
+        }
+    });
 }
 
 void SettingsDialog::refreshAkonadiStatus() {

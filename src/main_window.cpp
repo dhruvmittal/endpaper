@@ -8,13 +8,19 @@
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QClipboard>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFont>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
@@ -30,11 +36,13 @@
 #include <QMetaObject>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTableView>
 #include <QThread>
@@ -42,6 +50,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -442,6 +451,9 @@ MainWindow::MainWindow(Config& config,
 }
 
 MainWindow::~MainWindow() {
+    if (m_opCancel) {
+        m_opCancel->store(true);
+    }
     m_workers.request_stop();
     m_fetcher.stop();
     m_workers.stop_and_join();
@@ -471,7 +483,22 @@ void MainWindow::setupUi() {
     setCentralWidget(m_splitter);
 
     m_statusLabel = new QLabel("Ready", this);
+    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusBar()->addWidget(m_statusLabel, 1);
+
+    m_openOutputBtn = new QToolButton(this);
+    m_openOutputBtn->setText("Open Folder");
+    m_openOutputBtn->setIcon(QIcon::fromTheme(QStringLiteral("folder-open")));
+    m_openOutputBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_openOutputBtn->setAutoRaise(true);
+    m_openOutputBtn->setToolTip("Open folder containing the built EPUB");
+    m_openOutputBtn->setVisible(false);
+    connect(m_openOutputBtn, &QToolButton::clicked, this, [this]() {
+        if (!m_lastBuiltOutputDir.isEmpty()) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(m_lastBuiltOutputDir));
+        }
+    });
+    statusBar()->addPermanentWidget(m_openOutputBtn);
 
     m_busyBar = new QProgressBar(this);
     m_busyBar->setRange(0, 0);
@@ -480,13 +507,20 @@ void MainWindow::setupUi() {
     m_busyBar->setVisible(false);
     statusBar()->addPermanentWidget(m_busyBar);
 
-    auto* hintLabel = new QLabel(
-        " Ctrl+1–3 Source | Ctrl+F Filter | Space Check | Ctrl+Enter Stage | Ctrl+B Build | Ctrl+, Settings ",
-        this);
-    hintLabel->setEnabled(false);
-    statusBar()->addPermanentWidget(hintLabel);
+    m_cancelBtn = new QToolButton(this);
+    m_cancelBtn->setText("Cancel");
+    m_cancelBtn->setIcon(QIcon::fromTheme(QStringLiteral("process-stop")));
+    m_cancelBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_cancelBtn->setAutoRaise(true);
+    m_cancelBtn->setToolTip("Cancel current operation (Esc)");
+    m_cancelBtn->setVisible(false);
+    connect(m_cancelBtn, &QToolButton::clicked, this, &MainWindow::cancelActiveOperation);
+    statusBar()->addPermanentWidget(m_cancelBtn);
 
     buildMenuBar();
+    if (rememberState()) {
+        restoreUiState();
+    }
 }
 
 void MainWindow::buildToolBar() {
@@ -531,19 +565,10 @@ void MainWindow::buildToolBar() {
     m_settingsBtn->setText("&Settings…");
     m_settingsBtn->setIcon(QIcon::fromTheme("configure"));
     m_settingsBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_settingsBtn->setAutoRaise(true);
     m_settingsBtn->setToolTip("Configure Endpaper (Ctrl+,)");
     connect(m_settingsBtn, &QToolButton::clicked, this, &MainWindow::openSettings);
     m_toolBar->addWidget(m_settingsBtn);
-
-    m_menuBtn = new QToolButton(this);
-    m_menuBtn->setText("Menu");
-    m_menuBtn->setAccessibleName("Application menu");
-    m_menuBtn->setIcon(QIcon::fromTheme(QStringLiteral("application-menu")));
-    m_menuBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    m_menuBtn->setPopupMode(QToolButton::InstantPopup);
-    m_menuBtn->setToolTip("Application menu");
-    m_menuBtn->setAutoRaise(true);
-    m_menuBtnAction = m_toolBar->addWidget(m_menuBtn);
 
     m_toolBar->addSeparator();
     m_toolBar->addWidget(new QLabel(" Book: ", this));
@@ -561,6 +586,7 @@ void MainWindow::buildToolBar() {
     m_newBookBtn->setAccessibleName("Create new book");
     m_newBookBtn->setIcon(QIcon::fromTheme("document-new"));
     m_newBookBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_newBookBtn->setAutoRaise(true);
     m_newBookBtn->setToolTip("Create a new book (Ctrl+N)");
     connect(m_newBookBtn, &QToolButton::clicked, this, &MainWindow::createBookInteractive);
     m_toolBar->addWidget(m_newBookBtn);
@@ -570,6 +596,7 @@ void MainWindow::buildToolBar() {
     m_delBookBtn->setAccessibleName("Delete active book");
     m_delBookBtn->setIcon(QIcon::fromTheme("edit-delete"));
     m_delBookBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_delBookBtn->setAutoRaise(true);
     m_delBookBtn->setToolTip("Delete active book");
     connect(m_delBookBtn, &QToolButton::clicked, this, &MainWindow::deleteActiveBookInteractive);
     m_toolBar->addWidget(m_delBookBtn);
@@ -581,10 +608,21 @@ void MainWindow::buildToolBar() {
     m_queueToggleBtn->setAccessibleName("Toggle book queue sidebar");
     m_queueToggleBtn->setIcon(QIcon::fromTheme("sidebar-collapse-right"));
     m_queueToggleBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_queueToggleBtn->setAutoRaise(true);
     m_queueToggleBtn->setCheckable(true);
     m_queueToggleBtn->setChecked(true);
     m_queueToggleBtn->setToolTip("Show or hide book queue sidebar (Ctrl+\\, F4)");
     m_toolBar->addWidget(m_queueToggleBtn);
+
+    m_menuBtn = new QToolButton(this);
+    m_menuBtn->setText("Menu");
+    m_menuBtn->setAccessibleName("Application menu");
+    m_menuBtn->setIcon(QIcon::fromTheme(QStringLiteral("application-menu")));
+    m_menuBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_menuBtn->setPopupMode(QToolButton::InstantPopup);
+    m_menuBtn->setToolTip("Application menu");
+    m_menuBtn->setAutoRaise(true);
+    m_menuBtnAction = m_toolBar->addWidget(m_menuBtn);
 }
 
 QWidget* MainWindow::buildSourcesPane() {
@@ -604,6 +642,7 @@ QWidget* MainWindow::buildSourcesPane() {
     m_manageFoldersBtn->setIcon(QIcon::fromTheme("view-filter"));
     m_manageFoldersBtn->setText("Manage Folders");
     m_manageFoldersBtn->setAccessibleName("Manage visible KMail folders");
+    m_manageFoldersBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_manageFoldersBtn->setAutoRaise(true);
     m_manageFoldersBtn->setToolTip("Configure visible KMail accounts and folders…");
     connect(m_manageFoldersBtn, &QToolButton::clicked, this, &MainWindow::openFolderVisibilityDialog);
@@ -612,6 +651,7 @@ QWidget* MainWindow::buildSourcesPane() {
     m_refreshSourceBtn->setIcon(QIcon::fromTheme("view-refresh"));
     m_refreshSourceBtn->setText("Refresh");
     m_refreshSourceBtn->setAccessibleName("Refresh current source");
+    m_refreshSourceBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_refreshSourceBtn->setAutoRaise(true);
     m_refreshSourceBtn->setToolTip("Refresh current source (Ctrl+R, F5)");
     connect(m_refreshSourceBtn, &QToolButton::clicked, this, &MainWindow::refreshCurrentSource);
@@ -657,6 +697,7 @@ QWidget* MainWindow::buildSourcesPane() {
     // Source 1: Miniflux
     m_mfCategoryList = new QListWidget(m_sourceStack);
     m_mfCategoryList->installEventFilter(this);
+    m_mfEmptyLabel = createViewportPlaceholder(m_mfCategoryList->viewport());
     connect(m_mfCategoryList, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         m_lastMfCategoryId = item->data(Qt::UserRole).toLongLong();
@@ -673,6 +714,7 @@ QWidget* MainWindow::buildSourcesPane() {
 
     m_rssFeedList = new QListWidget(rssContainer);
     m_rssFeedList->installEventFilter(this);
+    m_rssEmptyLabel = createViewportPlaceholder(m_rssFeedList->viewport());
     connect(m_rssFeedList, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         fetchRssEntries(item->data(Qt::UserRole).toLongLong());
@@ -775,7 +817,7 @@ QWidget* MainWindow::buildArticlesPane() {
     auto* filterRow = new QHBoxLayout();
     filterRow->setSpacing(4);
     m_filterEdit = new QLineEdit(articlesPane);
-    m_filterEdit->setPlaceholderText("Filter articles (Ctrl+F; press Enter to search Miniflux server)");
+    m_filterEdit->setPlaceholderText("Filter emails… (Ctrl+F)");
     m_filterEdit->setClearButtonEnabled(true);
     connect(m_filterEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
         m_sourceFilters[m_activeSource] = text;
@@ -799,9 +841,9 @@ QWidget* MainWindow::buildArticlesPane() {
         m_articleModels[m_activeSource]->setRowsSelected(m_articleProxy->visibleSourceRows(), false);
     });
 
-    m_stageBtn = new QPushButton("Stage → (0)", articlesPane);
+    m_stageBtn = new QPushButton("Stage (0)", articlesPane);
     m_stageBtn->setIcon(QIcon::fromTheme("mail-forward"));
-    m_stageBtn->setToolTip("Stage checked articles into active book (Ctrl+Enter)");
+    m_stageBtn->setToolTip("Stage checked or highlighted articles into active book (Ctrl+Enter)");
     connect(m_stageBtn, &QPushButton::clicked, this, &MainWindow::stageSelectedOrHighlighted);
 
     filterRow->addWidget(m_filterEdit, 1);
@@ -821,6 +863,7 @@ QWidget* MainWindow::buildArticlesPane() {
     m_articleView->setShowGrid(false);
     m_articleView->setSortingEnabled(true);
     m_articleView->setWordWrap(false);
+    m_articleView->setContextMenuPolicy(Qt::CustomContextMenu);
     m_articleView->horizontalHeader()->setSectionResizeMode(ArticleTableModel::TitleColumn, QHeaderView::Stretch);
     m_articleView->horizontalHeader()->setSectionResizeMode(ArticleTableModel::AuthorColumn, QHeaderView::Interactive);
     m_articleView->horizontalHeader()->setSectionResizeMode(ArticleTableModel::DateColumn, QHeaderView::ResizeToContents);
@@ -828,6 +871,8 @@ QWidget* MainWindow::buildArticlesPane() {
     m_articleView->installEventFilter(this);
     m_articleEmptyLabel = createViewportPlaceholder(m_articleView->viewport());
     connect(m_articleView, &QTableView::doubleClicked, this, &MainWindow::onArticleDoubleClicked);
+    connect(m_articleView, &QTableView::customContextMenuRequested,
+            this, &MainWindow::showArticleContextMenu);
     connect(m_articleView->selectionModel(), &QItemSelectionModel::selectionChanged,
             this, &MainWindow::updateStageButtonLabel);
     connect(m_articleProxy, &QAbstractItemModel::rowsInserted, this, &MainWindow::updateEmptyPlaceholders);
@@ -890,7 +935,10 @@ QWidget* MainWindow::buildQueuePane() {
     m_chapterList = new QListWidget(m_queuePane);
     m_chapterList->setDragDropMode(QAbstractItemView::InternalMove);
     m_chapterList->setDefaultDropAction(Qt::MoveAction);
-    m_chapterList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_chapterList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_chapterList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_chapterList->setTextElideMode(Qt::ElideRight);
+    m_chapterList->setContextMenuPolicy(Qt::CustomContextMenu);
     m_chapterList->setAlternatingRowColors(true);
     m_chapterEmptyLabel = createViewportPlaceholder(m_chapterList->viewport());
 
@@ -908,6 +956,10 @@ QWidget* MainWindow::buildQueuePane() {
     connect(m_chapterList, &QListWidget::currentRowChanged, this, [this](int) {
         updateChapterButtonsState();
     });
+    connect(m_chapterList->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &MainWindow::updateChapterButtonsState);
+    connect(m_chapterList, &QListWidget::customContextMenuRequested,
+            this, &MainWindow::showChapterContextMenu);
     queueLayout->addWidget(m_chapterList, 1);
 
     // Compact Build group
@@ -942,7 +994,10 @@ QWidget* MainWindow::buildQueuePane() {
     buildForm->addRow("Output:", outRow);
     buildLayout->addLayout(buildForm);
 
-    auto* optsRow = new QHBoxLayout();
+    auto* optsGrid = new QGridLayout();
+    optsGrid->setContentsMargins(0, 0, 0, 0);
+    optsGrid->setHorizontalSpacing(12);
+    optsGrid->setVerticalSpacing(2);
     m_simplifyCheck = new QCheckBox("&Simplify HTML", buildBox);
     m_simplifyCheck->setToolTip("Simplify HTML for e-ink reading");
     m_simplifyCheck->setChecked(m_config.get_bool("epub", "simplify", true));
@@ -959,15 +1014,14 @@ QWidget* MainWindow::buildQueuePane() {
         m_config.save();
     });
 
-    m_appendCheck = new QCheckBox("&Append", buildBox);
+    m_appendCheck = new QCheckBox("A&ppend", buildBox);
     m_appendCheck->setChecked(false);
     m_appendCheck->setToolTip("Append chapters to existing EPUB (this session only)");
 
-    optsRow->addWidget(m_simplifyCheck);
-    optsRow->addWidget(m_keepImagesCheck);
-    optsRow->addWidget(m_appendCheck);
-    optsRow->addStretch();
-    buildLayout->addLayout(optsRow);
+    optsGrid->addWidget(m_simplifyCheck, 0, 0);
+    optsGrid->addWidget(m_keepImagesCheck, 0, 1);
+    optsGrid->addWidget(m_appendCheck, 1, 0);
+    buildLayout->addLayout(optsGrid);
 
     m_buildBtn = new QPushButton("Build &EPUB (Ctrl+B)", buildBox);
     m_buildBtn->setIcon(QIcon::fromTheme("run-build"));
@@ -1100,6 +1154,8 @@ void MainWindow::buildMenuBar() {
                            [this]() { openSettings(); });
 
     auto* helpMenu = new QMenu("&Help", this);
+    m_actShortcuts = addAct(helpMenu, "&Keyboard Shortcuts…", "configure-shortcuts", {},
+                            [this]() { showShortcutsDialog(); });
     m_actAbout = addAct(helpMenu, "&About Endpaper", "help-about", {},
                         [this]() { showAboutDialog(); });
 
@@ -1122,6 +1178,7 @@ void MainWindow::buildMenuBar() {
         m_hamburgerMenu->addMenu(bookMenu);
         m_hamburgerMenu->addSeparator();
         m_hamburgerMenu->addAction(m_actSettings);
+        m_hamburgerMenu->addAction(m_actShortcuts);
         m_hamburgerMenu->addAction(m_actAbout);
         m_hamburgerMenu->addSeparator();
         m_hamburgerMenu->addAction(m_actQuit);
@@ -1143,6 +1200,73 @@ void MainWindow::setQueueVisible(bool visible) {
         QSignalBlocker block(m_actToggleQueue);
         m_actToggleQueue->setChecked(visible);
     }
+    if (rememberState() && !m_restoringUiState) {
+        QSettings settings(
+            QString::fromStdString((m_config.state_dir() / "qt_ui.ini").string()),
+            QSettings::IniFormat);
+        settings.setValue("window/queueVisible", visible);
+    }
+}
+
+void MainWindow::restoreUiState() {
+    m_restoringUiState = true;
+    QSettings settings(
+        QString::fromStdString((m_config.state_dir() / "qt_ui.ini").string()),
+        QSettings::IniFormat);
+    const QByteArray geom = settings.value("window/geometry").toByteArray();
+    if (!geom.isEmpty()) {
+        restoreGeometry(geom);
+    }
+    const QByteArray split = settings.value("window/splitter").toByteArray();
+    if (!split.isEmpty() && m_splitter) {
+        m_splitter->restoreState(split);
+    }
+    if (settings.contains("window/queueVisible")) {
+        setQueueVisible(settings.value("window/queueVisible", true).toBool());
+    }
+    m_restoringUiState = false;
+}
+
+void MainWindow::saveUiState() {
+    if (!rememberState()) return;
+    QSettings settings(
+        QString::fromStdString((m_config.state_dir() / "qt_ui.ini").string()),
+        QSettings::IniFormat);
+    settings.setValue("window/geometry", saveGeometry());
+    if (m_splitter) {
+        settings.setValue("window/splitter", m_splitter->saveState());
+    }
+    if (m_queuePane) {
+        settings.setValue("window/queueVisible", m_queuePane->isVisible());
+    }
+    settings.sync();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    saveUiState();
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::showShortcutsDialog() {
+    QMessageBox::information(
+        this,
+        "Keyboard Shortcuts",
+        QStringLiteral(
+            "<table>"
+            "<tr><td><b>Ctrl+1–3</b> / <b>F1–F3</b></td><td>&nbsp;&nbsp;Switch source (KMail / Miniflux / RSS)</td></tr>"
+            "<tr><td><b>Ctrl+F</b></td><td>&nbsp;&nbsp;Focus article filter</td></tr>"
+            "<tr><td><b>Space</b></td><td>&nbsp;&nbsp;Toggle checkmark on selected articles</td></tr>"
+            "<tr><td><b>Ctrl+A</b></td><td>&nbsp;&nbsp;Select all visible articles</td></tr>"
+            "<tr><td><b>Ctrl+Enter</b></td><td>&nbsp;&nbsp;Stage checked or highlighted articles</td></tr>"
+            "<tr><td><b>Ctrl+N</b></td><td>&nbsp;&nbsp;New book</td></tr>"
+            "<tr><td><b>Ctrl+B</b></td><td>&nbsp;&nbsp;Build EPUB</td></tr>"
+            "<tr><td><b>Ctrl+R</b> / <b>F5</b></td><td>&nbsp;&nbsp;Refresh current source</td></tr>"
+            "<tr><td><b>Ctrl+\\</b> / <b>F4</b></td><td>&nbsp;&nbsp;Toggle Book Queue sidebar</td></tr>"
+            "<tr><td><b>Alt+Up / Alt+Down</b></td><td>&nbsp;&nbsp;Move selected chapter up / down</td></tr>"
+            "<tr><td><b>Del / Backspace</b></td><td>&nbsp;&nbsp;Remove selected chapter(s) or RSS feed</td></tr>"
+            "<tr><td><b>Esc</b></td><td>&nbsp;&nbsp;Cancel busy operation / close RSS bar / clear filter</td></tr>"
+            "<tr><td><b>Ctrl+,</b></td><td>&nbsp;&nbsp;Open Settings</td></tr>"
+            "</table>"));
 }
 
 void MainWindow::showAboutDialog() {
@@ -1185,6 +1309,18 @@ void MainWindow::setupShortcuts() {
     auto* rssDelSc = new QShortcut(QKeySequence::Delete, m_rssFeedList);
     rssDelSc->setContext(Qt::WidgetShortcut);
     connect(rssDelSc, &QShortcut::activated, this, &MainWindow::removeSelectedRssFeed);
+
+    auto* escSc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    escSc->setContext(Qt::WindowShortcut);
+    connect(escSc, &QShortcut::activated, this, [this]() {
+        if (m_busy) {
+            cancelActiveOperation();
+        } else if (m_rssAddWidget && m_rssAddWidget->isVisible()) {
+            toggleRssAddBar(false);
+        } else if (m_filterEdit && m_filterEdit->hasFocus() && !m_filterEdit->text().isEmpty()) {
+            m_filterEdit->clear();
+        }
+    });
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
@@ -1284,6 +1420,19 @@ void MainWindow::setStatus(const QString& msg, bool isError) {
     applyStatusStyle();
 }
 
+std::shared_ptr<std::atomic<bool>> MainWindow::beginOperationCancelToken() {
+    auto tok = std::make_shared<std::atomic<bool>>(false);
+    m_opCancel = tok;
+    return tok;
+}
+
+void MainWindow::cancelActiveOperation() {
+    if (!m_busy || !m_opCancel) return;
+    m_opCancel->store(true);
+    if (m_cancelBtn) m_cancelBtn->setEnabled(false);
+    setStatus("Canceling…");
+}
+
 void MainWindow::setBusy(bool busy) {
     if (QThread::currentThread() != thread()) {
         QMetaObject::invokeMethod(this, [this, busy]() {
@@ -1292,7 +1441,14 @@ void MainWindow::setBusy(bool busy) {
         return;
     }
     m_busy = busy;
+    if (!busy) {
+        m_opCancel.reset();
+    }
     m_busyBar->setVisible(busy);
+    if (m_cancelBtn) {
+        m_cancelBtn->setVisible(busy);
+        m_cancelBtn->setEnabled(busy);
+    }
     m_manageFoldersBtn->setEnabled(!busy);
     m_refreshSourceBtn->setEnabled(!busy);
     m_rssToggleAddBtn->setEnabled(!busy);
@@ -1326,6 +1482,27 @@ void MainWindow::updateEmptyPlaceholders() {
             m_articleEmptyLabel->setText("Select a Miniflux category on the left to load entries");
         } else {
             m_articleEmptyLabel->setText("Select an RSS feed on the left to load articles");
+        }
+    }
+
+    if (m_mfEmptyLabel) {
+        bool mfEmpty = (m_mfCategoryList->count() == 0);
+        m_mfEmptyLabel->setVisible(mfEmpty);
+        if (mfEmpty) {
+            bool configured = !m_config.get("miniflux", "url", "").empty() &&
+                              !m_config.get("miniflux", "token", "").empty();
+            m_mfEmptyLabel->setText(
+                configured
+                    ? "Click Refresh to load\nMiniflux categories"
+                    : "Configure Miniflux URL and token\nin Settings (Ctrl+,)");
+        }
+    }
+
+    if (m_rssEmptyLabel) {
+        bool rssEmpty = (m_rssFeedList->count() == 0);
+        m_rssEmptyLabel->setVisible(rssEmpty);
+        if (rssEmpty) {
+            m_rssEmptyLabel->setText("No RSS feeds saved\nClick Add Feed below to subscribe");
         }
     }
 
@@ -1373,6 +1550,13 @@ void MainWindow::setActiveSource(int index) {
 
     static const char* kHeaders[3] = {"KMail Folders", "Miniflux Categories", "RSS Feeds"};
     m_sourceHeaderLabel->setText(kHeaders[m_activeSource]);
+
+    static const char* kFilterPlaceholders[3] = {
+        "Filter emails… (Ctrl+F)",
+        "Filter or press Enter to search Miniflux… (Ctrl+F)",
+        "Filter RSS articles… (Ctrl+F)",
+    };
+    m_filterEdit->setPlaceholderText(kFilterPlaceholders[m_activeSource]);
 
     m_articleProxy->setSourceModel(m_articleModels[m_activeSource]);
     m_articleView->horizontalHeader()->setSectionResizeMode(ArticleTableModel::TitleColumn, QHeaderView::Stretch);
@@ -1644,6 +1828,7 @@ void MainWindow::loadCategoriesIntoList(const std::vector<MinifluxCategory>& cat
         if (c.id == m_lastMfCategoryId) matchRow = i;
     }
     if (m_mfCategoryList->count() > 0) m_mfCategoryList->setCurrentRow(matchRow);
+    updateEmptyPlaceholders();
 }
 
 void MainWindow::loadRssFeedsIntoList() {
@@ -1660,6 +1845,7 @@ void MainWindow::loadRssFeedsIntoList() {
     if (matchRow >= 0) m_rssFeedList->setCurrentRow(matchRow);
     else if (m_rssFeedList->count() > 0) m_rssFeedList->setCurrentRow(0);
     m_rssRemoveBtn->setEnabled(!m_busy && m_rssFeedList->currentItem() != nullptr);
+    updateEmptyPlaceholders();
 }
 
 void MainWindow::refreshCurrentSource() {
@@ -1690,27 +1876,43 @@ void MainWindow::fetchFolders() {
 
     setBusy(true);
     setStatus("Fetching KMail folders…");
+    auto cancelFlag = beginOperationCancelToken();
     auto fut = std::make_shared<std::future<std::vector<FolderInfo>>>(m_fetcher.fetch_folders());
     bool shouldCache = cacheMetadata();
 
-    m_workers.launch([this, fut, shouldCache]() {
+    m_workers.launch([this, fut, shouldCache, cancelFlag]() {
         try {
             auto folders = fut->get();
             if (m_workers.is_shutting_down()) return;
+            if (cancelFlag->load()) {
+                setStatus("Canceled.", false);
+                setBusy(false);
+                return;
+            }
             if (shouldCache) m_db.save_folder_cache(folders);
 
-            QMetaObject::invokeMethod(this, [this, folders = std::move(folders)]() mutable {
+            QMetaObject::invokeMethod(this, [this, folders = std::move(folders), cancelFlag]() mutable {
                 if (m_workers.is_shutting_down()) return;
+                if (cancelFlag->load()) {
+                    setStatus("Canceled.", false);
+                    setBusy(false);
+                    return;
+                }
                 size_t n = folders.size();
                 setFolders(std::move(folders));
                 setStatus(QString("Loaded %1 KMail folders").arg(n));
                 setBusy(false);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus(QString::fromStdString(e.what()), true);
+            if (cancelFlag->load()) {
+                setStatus("Canceled.", false);
+            } else {
+                setStatus(QString::fromStdString(e.what()), true);
+            }
             setBusy(false);
         } catch (...) {
-            setStatus("Error fetching KMail folders.", true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QStringLiteral("Error fetching KMail folders."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -1730,12 +1932,18 @@ void MainWindow::fetchEmails(int64_t collectionId) {
 
     setBusy(true);
     setStatus("Fetching emails…");
+    auto cancelFlag = beginOperationCancelToken();
     auto fut = std::make_shared<std::future<std::vector<EmailItem>>>(m_fetcher.fetch_emails(collectionId));
 
-    m_workers.launch([this, fut]() {
+    m_workers.launch([this, fut, cancelFlag]() {
         try {
             auto emails = fut->get();
             if (m_workers.is_shutting_down()) return;
+            if (cancelFlag->load()) {
+                setStatus("Canceled.", false);
+                setBusy(false);
+                return;
+            }
 
             std::vector<ArticleRow> rows;
             rows.reserve(emails.size());
@@ -1746,18 +1954,25 @@ void MainWindow::fetchEmails(int64_t collectionId) {
                 });
             }
 
-            QMetaObject::invokeMethod(this, [this, rows = std::move(rows)]() mutable {
+            QMetaObject::invokeMethod(this, [this, rows = std::move(rows), cancelFlag]() mutable {
                 if (m_workers.is_shutting_down()) return;
+                if (cancelFlag->load()) {
+                    setStatus("Canceled.", false);
+                    setBusy(false);
+                    return;
+                }
                 size_t n = rows.size();
                 m_articleModels[0]->setArticles(std::move(rows));
                 setStatus(QString("Loaded %1 emails").arg(n));
                 setBusy(false);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus(QString::fromStdString(e.what()), true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QString::fromStdString(e.what()),
+                      !cancelFlag->load());
             setBusy(false);
         } catch (...) {
-            setStatus("Error fetching emails.", true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QStringLiteral("Error fetching emails."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -1776,25 +1991,38 @@ void MainWindow::fetchMinifluxCategories() {
     setBusy(true);
     setStatus("Fetching Miniflux categories…");
     bool shouldCache = cacheMetadata();
+    auto cancelFlag = beginOperationCancelToken();
 
-    m_workers.launch([this, shouldCache]() {
+    m_workers.launch([this, shouldCache, cancelFlag]() {
         try {
-            auto cats = m_minifluxFetcher.fetch_categories(m_workers.stop_flag()).get();
+            auto cats = m_minifluxFetcher.fetch_categories(cancelFlag.get()).get();
             if (m_workers.is_shutting_down()) return;
+            if (cancelFlag->load()) {
+                setStatus("Canceled.", false);
+                setBusy(false);
+                return;
+            }
             if (shouldCache) m_db.save_category_cache(cats);
 
             auto wrapped = with_all_category(cats);
-            QMetaObject::invokeMethod(this, [this, wrapped = std::move(wrapped), rawCount = cats.size()]() {
+            QMetaObject::invokeMethod(this, [this, wrapped = std::move(wrapped), rawCount = cats.size(), cancelFlag]() {
                 if (m_workers.is_shutting_down()) return;
+                if (cancelFlag->load()) {
+                    setStatus("Canceled.", false);
+                    setBusy(false);
+                    return;
+                }
                 loadCategoriesIntoList(wrapped);
                 setStatus(QString("Loaded %1 Miniflux categories").arg(rawCount));
                 setBusy(false);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus(QString::fromStdString(e.what()), true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QString::fromStdString(e.what()),
+                      !cancelFlag->load());
             setBusy(false);
         } catch (...) {
-            setStatus("Error fetching Miniflux categories.", true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QStringLiteral("Error fetching Miniflux categories."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -1824,11 +2052,17 @@ void MainWindow::fetchMinifluxEntries() {
 
     setBusy(true);
     setStatus("Fetching Miniflux entries…");
+    auto cancelFlag = beginOperationCancelToken();
 
-    m_workers.launch([this, params]() {
+    m_workers.launch([this, params, cancelFlag]() {
         try {
-            auto entries = m_minifluxFetcher.fetch_entries(params, m_workers.stop_flag()).get();
+            auto entries = m_minifluxFetcher.fetch_entries(params, cancelFlag.get()).get();
             if (m_workers.is_shutting_down()) return;
+            if (cancelFlag->load()) {
+                setStatus("Canceled.", false);
+                setBusy(false);
+                return;
+            }
 
             std::vector<ArticleRow> rows;
             rows.reserve(entries.size());
@@ -1839,18 +2073,25 @@ void MainWindow::fetchMinifluxEntries() {
                 });
             }
 
-            QMetaObject::invokeMethod(this, [this, rows = std::move(rows)]() mutable {
+            QMetaObject::invokeMethod(this, [this, rows = std::move(rows), cancelFlag]() mutable {
                 if (m_workers.is_shutting_down()) return;
+                if (cancelFlag->load()) {
+                    setStatus("Canceled.", false);
+                    setBusy(false);
+                    return;
+                }
                 size_t n = rows.size();
                 m_articleModels[1]->setArticles(std::move(rows));
                 setStatus(QString("Loaded %1 Miniflux entries").arg(n));
                 setBusy(false);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus(QString::fromStdString(e.what()), true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QString::fromStdString(e.what()),
+                      !cancelFlag->load());
             setBusy(false);
         } catch (...) {
-            setStatus("Error fetching Miniflux entries.", true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QStringLiteral("Error fetching Miniflux entries."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -1876,11 +2117,17 @@ void MainWindow::fetchRssEntries(int64_t feedId) {
     size_t maxItems = static_cast<size_t>(std::max(0, m_config.get_int("rss", "max_articles", 50)));
     setBusy(true);
     setStatus(QString("Fetching RSS: %1…").arg(QString::fromStdString(title)));
+    auto cancelFlag = beginOperationCancelToken();
 
-    m_workers.launch([this, url, maxItems]() {
+    m_workers.launch([this, url, maxItems, cancelFlag]() {
         try {
-            auto entries = m_rssFetcher.fetch_items(url, maxItems, m_workers.stop_flag()).get();
+            auto entries = m_rssFetcher.fetch_items(url, maxItems, cancelFlag.get()).get();
             if (m_workers.is_shutting_down()) return;
+            if (cancelFlag->load()) {
+                setStatus("Canceled.", false);
+                setBusy(false);
+                return;
+            }
 
             std::vector<ArticleRow> rows;
             rows.reserve(entries.size());
@@ -1891,18 +2138,25 @@ void MainWindow::fetchRssEntries(int64_t feedId) {
                 });
             }
 
-            QMetaObject::invokeMethod(this, [this, rows = std::move(rows)]() mutable {
+            QMetaObject::invokeMethod(this, [this, rows = std::move(rows), cancelFlag]() mutable {
                 if (m_workers.is_shutting_down()) return;
+                if (cancelFlag->load()) {
+                    setStatus("Canceled.", false);
+                    setBusy(false);
+                    return;
+                }
                 size_t n = rows.size();
                 m_articleModels[2]->setArticles(std::move(rows));
                 setStatus(QString("Loaded %1 RSS articles").arg(n));
                 setBusy(false);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus(QString::fromStdString(e.what()), true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QString::fromStdString(e.what()),
+                      !cancelFlag->load());
             setBusy(false);
         } catch (...) {
-            setStatus("Error fetching RSS entries.", true);
+            setStatus(cancelFlag->load() ? QStringLiteral("Canceled.") : QStringLiteral("Error fetching RSS entries."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -1963,13 +2217,91 @@ void MainWindow::removeSelectedRssFeed() {
 // ── Staging ──────────────────────────────────────────────────────────────────
 
 void MainWindow::updateStageButtonLabel() {
-    int count = m_articleModels[m_activeSource]->selectedCount();
-    m_stageBtn->setText(QString("Stage → (%1)").arg(count));
-    bool hasSelectedOrFocused = count > 0 ||
-        (m_articleView->selectionModel() && !m_articleView->selectionModel()->selectedRows(0).isEmpty());
-    bool enabled = !m_busy && m_selectedBookId != -1 && hasSelectedOrFocused;
+    int checkedCount = m_articleModels[m_activeSource]->selectedCount();
+    int highlightedCount = (m_articleView->selectionModel())
+        ? static_cast<int>(m_articleView->selectionModel()->selectedRows(0).size())
+        : 0;
+    int effectiveCount = (checkedCount > 0) ? checkedCount : highlightedCount;
+    m_stageBtn->setText(QString("Stage (%1)").arg(effectiveCount));
+    bool enabled = !m_busy && m_selectedBookId != -1 && effectiveCount > 0;
     m_stageBtn->setEnabled(enabled);
     if (m_actStage) m_actStage->setEnabled(enabled);
+}
+
+void MainWindow::showArticleContextMenu(const QPoint& pos) {
+    QMenu menu(this);
+    QModelIndex clicked = m_articleView->indexAt(pos);
+    if (clicked.isValid() && m_articleView->selectionModel() &&
+        !m_articleView->selectionModel()->isRowSelected(clicked.row(), QModelIndex())) {
+        m_articleView->selectRow(clicked.row());
+    }
+
+    int checkedCount = m_articleModels[m_activeSource]->selectedCount();
+    int highlightedCount = (m_articleView->selectionModel())
+        ? static_cast<int>(m_articleView->selectionModel()->selectedRows(0).size())
+        : 0;
+    int effectiveCount = (checkedCount > 0) ? checkedCount : highlightedCount;
+
+    QAction* stageAct = menu.addAction(
+        QIcon::fromTheme(QStringLiteral("mail-forward")),
+        QString("Stage (%1)").arg(effectiveCount));
+    stageAct->setEnabled(!m_busy && m_selectedBookId != -1 && effectiveCount > 0);
+    connect(stageAct, &QAction::triggered, this, &MainWindow::stageSelectedOrHighlighted);
+
+    QAction* toggleAct = menu.addAction("Toggle Checkmark");
+    toggleAct->setEnabled(!m_busy && (highlightedCount > 0 || m_articleView->currentIndex().isValid()));
+    connect(toggleAct, &QAction::triggered, this, [this]() {
+        std::vector<int> sourceRows;
+        if (m_articleView->selectionModel()) {
+            const auto selected = m_articleView->selectionModel()->selectedRows(0);
+            for (const QModelIndex& proxyIdx : selected) {
+                sourceRows.push_back(m_articleProxy->mapToSource(proxyIdx).row());
+            }
+        }
+        if (sourceRows.empty() && m_articleView->currentIndex().isValid()) {
+            sourceRows.push_back(m_articleProxy->mapToSource(m_articleView->currentIndex()).row());
+        }
+        m_articleModels[m_activeSource]->toggleRows(sourceRows);
+    });
+
+    QString articleUrl;
+    QModelIndex targetIdx = clicked.isValid() ? clicked : m_articleView->currentIndex();
+    if (targetIdx.isValid()) {
+        int sourceRow = m_articleProxy->mapToSource(targetIdx).row();
+        if (const ArticleRow* row = m_articleModels[m_activeSource]->rowAt(sourceRow)) {
+            QString u = QString::fromStdString(row->url).trimmed();
+            if (u.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
+                u.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+                articleUrl = u;
+            }
+        }
+    }
+
+    if (!articleUrl.isEmpty()) {
+        menu.addSeparator();
+        QAction* openUrlAct = menu.addAction(
+            QIcon::fromTheme(QStringLiteral("internet-web-browser")),
+            "Open in Browser");
+        connect(openUrlAct, &QAction::triggered, this, [articleUrl]() {
+            QDesktopServices::openUrl(QUrl(articleUrl));
+        });
+
+        QAction* copyUrlAct = menu.addAction(
+            QIcon::fromTheme(QStringLiteral("edit-copy")),
+            "Copy URL");
+        connect(copyUrlAct, &QAction::triggered, this, [this, articleUrl]() {
+            if (QClipboard* cb = QGuiApplication::clipboard()) {
+                cb->setText(articleUrl);
+                setStatus("Copied URL to clipboard.");
+            }
+        });
+    }
+
+    menu.addSeparator();
+    if (m_actSelectAll) menu.addAction(m_actSelectAll);
+    if (m_actSelectNone) menu.addAction(m_actSelectNone);
+
+    menu.exec(m_articleView->viewport()->mapToGlobal(pos));
 }
 
 void MainWindow::stageSelectedOrHighlighted() {
@@ -2014,7 +2346,8 @@ void MainWindow::stageItems(int sourceIndex,
     opts.stub_char_threshold = static_cast<size_t>(std::max(0, m_config.get_int("fetching", "stub_char_threshold", 1000)));
     opts.request_delay_ms = std::max(0, m_config.get_int("fetching", "request_delay_ms", 1000));
 
-    StubResolver resolver = make_resolver(sourceIndex, &m_minifluxFetcher, &m_htmlExtractor, m_workers.stop_flag());
+    auto cancelFlag = beginOperationCancelToken();
+    StubResolver resolver = make_resolver(sourceIndex, &m_minifluxFetcher, &m_htmlExtractor, cancelFlag.get());
     int64_t bookId = m_selectedBookId;
     QString bookTitle = currentBookTitle();
 
@@ -2023,15 +2356,16 @@ void MainWindow::stageItems(int sourceIndex,
 
     m_workers.launch([this, sourceIndex, bookId, bookTitle, items = std::move(items),
                       checkedRowsToClear = std::move(checkedRowsToClear),
-                      opts, resolver = std::move(resolver)]() mutable {
+                      opts, resolver = std::move(resolver), cancelFlag]() mutable {
         try {
             StageResult res = stage_articles(
                 m_db, bookId, items, opts, resolver,
                 [this](const std::string& msg) { setStatus(QString::fromStdString(msg)); },
-                m_workers.stop_flag());
+                cancelFlag.get());
 
             QMetaObject::invokeMethod(this, [this, sourceIndex, res, bookTitle,
-                                             checkedRowsToClear = std::move(checkedRowsToClear)]() mutable {
+                                             checkedRowsToClear = std::move(checkedRowsToClear),
+                                             cancelFlag]() mutable {
                 if (m_workers.is_shutting_down()) return;
                 if (res.staged > 0 && !checkedRowsToClear.empty()) {
                     if (static_cast<size_t>(res.staged) < checkedRowsToClear.size()) {
@@ -2040,6 +2374,15 @@ void MainWindow::stageItems(int sourceIndex,
                     if (auto* model = articleModel(sourceIndex)) {
                         model->setRowsSelected(checkedRowsToClear, false);
                     }
+                }
+                if (cancelFlag->load()) {
+                    if (res.staged > 0) refreshBooks();
+                    setStatus(res.staged > 0
+                                  ? QString("Canceled after staging %1 article(s).").arg(res.staged)
+                                  : QStringLiteral("Canceled."),
+                              false);
+                    setBusy(false);
+                    return;
                 }
                 refreshBooks();
                 QString summary = QString("Staged %1 article(s) into \"%2\"").arg(res.staged).arg(bookTitle);
@@ -2050,10 +2393,16 @@ void MainWindow::stageItems(int sourceIndex,
                 setBusy(false);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus("Staging error: " + QString::fromStdString(e.what()), true);
+            setStatus(cancelFlag->load()
+                          ? QStringLiteral("Canceled.")
+                          : ("Staging error: " + QString::fromStdString(e.what())),
+                      !cancelFlag->load());
             setBusy(false);
         } catch (...) {
-            setStatus("Unexpected staging error.", true);
+            setStatus(cancelFlag->load()
+                          ? QStringLiteral("Canceled.")
+                          : QStringLiteral("Unexpected staging error."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -2117,6 +2466,9 @@ void MainWindow::refreshChapters() {
             QString label = QString("%1. %2").arg(i + 1).arg(QString::fromStdString(c.subject));
             if (!c.sender.empty()) label += " — " + QString::fromStdString(c.sender);
             auto* item = new QListWidgetItem(label, m_chapterList);
+            QString tip = QString::fromStdString(c.subject);
+            if (!c.sender.empty()) tip += "\nAuthor: " + QString::fromStdString(c.sender);
+            item->setToolTip(tip);
             item->setData(Qt::UserRole, static_cast<qint64>(c.id));
         }
         if (prevRow >= 0 && prevRow < m_chapterList->count()) {
@@ -2181,11 +2533,36 @@ void MainWindow::deleteActiveBookInteractive() {
     setStatus("Deleted book: " + title);
 }
 
+std::vector<int> MainWindow::selectedChapterRows() const {
+    std::vector<int> rows;
+    if (m_chapterList && m_chapterList->selectionModel()) {
+        const auto idxs = m_chapterList->selectionModel()->selectedRows();
+        rows.reserve(static_cast<size_t>(idxs.size()));
+        for (const QModelIndex& idx : idxs) {
+            int r = idx.row();
+            if (r >= 0 && r < static_cast<int>(m_chapters.size())) {
+                rows.push_back(r);
+            }
+        }
+    }
+    if (rows.empty() && m_chapterList) {
+        int cur = m_chapterList->currentRow();
+        if (cur >= 0 && cur < static_cast<int>(m_chapters.size())) {
+            rows.push_back(cur);
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
+}
+
 bool MainWindow::moveChapterByDelta(int delta) {
     if (m_busy || m_selectedBookId == -1) return false;
-    int row = m_chapterList->currentRow();
+    auto rows = selectedChapterRows();
+    if (rows.size() != 1) return false;
+    int row = rows[0];
     int target = row + delta;
-    if (row < 0 || target < 0 || target >= static_cast<int>(m_chapters.size())) return false;
+    if (target < 0 || target >= static_cast<int>(m_chapters.size())) return false;
 
     int64_t cid = m_chapters[static_cast<size_t>(row)].id;
     if (!m_db.move_chapter(m_selectedBookId, cid, delta)) return false;
@@ -2197,17 +2574,39 @@ bool MainWindow::moveChapterByDelta(int delta) {
 
 bool MainWindow::deleteSelectedChapter() {
     if (m_busy || m_selectedBookId == -1) return false;
-    int row = m_chapterList->currentRow();
-    if (row < 0 || row >= static_cast<int>(m_chapters.size())) return false;
+    auto rows = selectedChapterRows();
+    if (rows.empty()) return false;
 
-    int64_t cid = m_chapters[static_cast<size_t>(row)].id;
-    m_db.delete_chapter(cid);
+    int firstRow = rows.front();
+    for (int r : rows) {
+        m_db.delete_chapter(m_chapters[static_cast<size_t>(r)].id);
+    }
     m_db.renumber_chapters(m_selectedBookId);
     refreshBooks();
     if (m_chapterList->count() > 0) {
-        m_chapterList->setCurrentRow(std::min(row, m_chapterList->count() - 1));
+        m_chapterList->setCurrentRow(std::min(firstRow, m_chapterList->count() - 1));
     }
     return true;
+}
+
+void MainWindow::showChapterContextMenu(const QPoint& pos) {
+    QListWidgetItem* item = m_chapterList->itemAt(pos);
+    if (item && !item->isSelected()) {
+        m_chapterList->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+    }
+    updateChapterButtonsState();
+
+    QMenu menu(this);
+    if (m_actChUp) menu.addAction(m_actChUp);
+    if (m_actChDown) menu.addAction(m_actChDown);
+    menu.addSeparator();
+    if (m_actChSort) menu.addAction(m_actChSort);
+    if (m_actChReverse) menu.addAction(m_actChReverse);
+    menu.addSeparator();
+    if (m_actChRemove) menu.addAction(m_actChRemove);
+    if (m_actChClear) menu.addAction(m_actChClear);
+
+    menu.exec(m_chapterList->viewport()->mapToGlobal(pos));
 }
 
 void MainWindow::autoSortChapters() {
@@ -2272,12 +2671,13 @@ void MainWindow::updateBookControlsState() {
 
 void MainWindow::updateChapterButtonsState() {
     int count = m_chapterList->count();
-    int row = m_chapterList->currentRow();
-    bool hasSelection = (row >= 0 && row < count);
-    bool canUp = !m_busy && hasSelection && row > 0;
-    bool canDown = !m_busy && hasSelection && row + 1 < count;
+    auto rows = selectedChapterRows();
+    bool hasAnySelection = !rows.empty();
+    bool singleSelection = (rows.size() == 1);
+    bool canUp = !m_busy && singleSelection && rows[0] > 0;
+    bool canDown = !m_busy && singleSelection && rows[0] + 1 < count;
     bool canMulti = !m_busy && count > 1;
-    bool canRemove = !m_busy && hasSelection;
+    bool canRemove = !m_busy && hasAnySelection;
     bool canClear = !m_busy && count > 0;
     m_chUpBtn->setEnabled(canUp);
     m_chDownBtn->setEnabled(canDown);
@@ -2289,7 +2689,12 @@ void MainWindow::updateChapterButtonsState() {
     if (m_actChDown) m_actChDown->setEnabled(canDown);
     if (m_actChSort) m_actChSort->setEnabled(canMulti);
     if (m_actChReverse) m_actChReverse->setEnabled(canMulti);
-    if (m_actChRemove) m_actChRemove->setEnabled(canRemove);
+    if (m_actChRemove) {
+        m_actChRemove->setEnabled(canRemove);
+        m_actChRemove->setText(rows.size() > 1
+                                   ? QString("Remove %1 Selected &Chapters").arg(rows.size())
+                                   : QStringLiteral("Remove Selected &Chapter"));
+    }
     if (m_actChClear) m_actChClear->setEnabled(canClear);
 }
 
@@ -2307,7 +2712,21 @@ void MainWindow::updateOutputPlaceholder() {
 }
 
 void MainWindow::browseBuildOutputFolder() {
-    QString chosen = QFileDialog::getExistingDirectory(this, "Select EPUB Output Folder");
+    QString initialDir = m_outputPathEdit->text().trimmed();
+    if (!initialDir.isEmpty()) {
+        QFileInfo fi(initialDir);
+        if (initialDir.endsWith(QStringLiteral(".epub"), Qt::CaseInsensitive) || fi.isFile()) {
+            initialDir = fi.absolutePath();
+        }
+    } else {
+        std::string defaultFolder = m_config.get("general", "default_folder", "");
+        if (!defaultFolder.empty()) {
+            initialDir = QString::fromStdString(defaultFolder);
+        } else {
+            initialDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        }
+    }
+    QString chosen = QFileDialog::getExistingDirectory(this, "Select EPUB Output Folder", initialDir);
     if (!chosen.isEmpty()) {
         m_outputPathEdit->setText(chosen);
     }
@@ -2335,23 +2754,43 @@ void MainWindow::buildEpubAction() {
     opts.simplify = m_simplifyCheck->isChecked();
     opts.keep_images = m_keepImagesCheck->isChecked();
 
+    if (m_openOutputBtn) m_openOutputBtn->setVisible(false);
+    auto cancelFlag = beginOperationCancelToken();
     setBusy(true);
     setStatus(QString("Building EPUB: %1…").arg(QString::fromStdString(bookTitle)));
 
-    m_workers.launch([this, bookTitle, chapters = std::move(chapters), opts]() {
+    m_workers.launch([this, bookTitle, chapters = std::move(chapters), opts, cancelFlag]() {
         try {
             BuildResult res = build_book_epub(
                 bookTitle, chapters, opts,
                 [this](const std::string& step) { setStatus(QString::fromStdString(step)); },
-                m_workers.stop_flag());
+                cancelFlag.get());
 
-            setStatus(QString::fromStdString(format_build_summary(res, opts.keep_images)), false);
-            setBusy(false);
+            QMetaObject::invokeMethod(this, [this, res, keepImages = opts.keep_images, cancelFlag]() {
+                if (m_workers.is_shutting_down()) return;
+                if (cancelFlag->load()) {
+                    setStatus("Canceled.", false);
+                    setBusy(false);
+                    return;
+                }
+                m_lastBuiltOutputDir = QFileInfo(QString::fromStdString(res.output_path)).absolutePath();
+                if (m_openOutputBtn) {
+                    m_openOutputBtn->setVisible(!m_lastBuiltOutputDir.isEmpty());
+                }
+                setStatus(QString::fromStdString(format_build_summary(res, keepImages)), false);
+                setBusy(false);
+            }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
-            setStatus("Build error: " + QString::fromStdString(e.what()), true);
+            setStatus(cancelFlag->load()
+                          ? QStringLiteral("Canceled.")
+                          : ("Build error: " + QString::fromStdString(e.what())),
+                      !cancelFlag->load());
             setBusy(false);
         } catch (...) {
-            setStatus("Unexpected build error.", true);
+            setStatus(cancelFlag->load()
+                          ? QStringLiteral("Canceled.")
+                          : QStringLiteral("Unexpected build error."),
+                      !cancelFlag->load());
             setBusy(false);
         }
     });
@@ -2387,6 +2826,7 @@ void MainWindow::openSettings() {
     }
 
     updateOutputPlaceholder();
+    updateEmptyPlaceholders();
     setStatus("Settings saved.");
 }
 

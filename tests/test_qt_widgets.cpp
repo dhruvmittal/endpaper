@@ -8,6 +8,7 @@
 #include "settings_dialog.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QKeyEvent>
@@ -17,6 +18,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTableView>
 #include <QThread>
 #include <QToolBar>
@@ -119,9 +121,18 @@ int main(int argc, char* argv[]) {
         assert(menuBtn->menu() != nullptr);
     }
     assert(bookCombo->x() + bookCombo->width() < queueBtn->x());
-    for (QObject* child : tb->children()) {
-        if (auto* w = qobject_cast<QWidget*>(child); w && w != queueBtn && w->isVisibleTo(tb)) {
-            assert(w->x() <= queueBtn->x());
+    if (window.hasGlobalMenu()) {
+        for (QObject* child : tb->children()) {
+            if (auto* w = qobject_cast<QWidget*>(child); w && w != queueBtn && w->isVisibleTo(tb)) {
+                assert(w->x() <= queueBtn->x());
+            }
+        }
+    } else {
+        assert(queueBtn->x() + queueBtn->width() <= menuBtn->x());
+        for (QObject* child : tb->children()) {
+            if (auto* w = qobject_cast<QWidget*>(child); w && w != menuBtn && w->isVisibleTo(tb)) {
+                assert(w->x() <= menuBtn->x());
+            }
         }
     }
     assert(window.queuePane()->isVisible());
@@ -147,6 +158,10 @@ int main(int argc, char* argv[]) {
     assert(window.chapterCount() == 3);
     QApplication::processEvents();
     assert(!window.chapterEmptyLabel()->isVisible());
+    assert(window.chapterList()->horizontalScrollBarPolicy() == Qt::ScrollBarAlwaysOff);
+    assert(window.chapterList()->textElideMode() == Qt::ElideRight);
+    assert(window.chapterList()->item(0)->toolTip().contains("Part 10: Ten"));
+    assert(window.chapterList()->item(0)->toolTip().contains("Alice"));
 
     window.chapterList()->setCurrentRow(0);
     assert(window.moveChapterByDelta(+1));
@@ -187,9 +202,15 @@ int main(int argc, char* argv[]) {
     assert(window.deleteSelectedChapter());
     assert(window.chapterCount() == 2);
 
+    // Multi-select chapter deletion
+    window.chapterList()->selectAll();
+    assert(window.deleteSelectedChapter());
+    assert(window.chapterCount() == 0);
+
     // ── Source Switching & Per-Source Filtering / Selection ───────────────
     window.setActiveSource(0);
     assert(window.activeSource() == 0);
+    assert(window.filterEdit()->placeholderText().contains("emails", Qt::CaseInsensitive));
     QApplication::processEvents();
     assert(window.articleEmptyLabel()->isVisible());
     window.filterEdit()->setText("rust");
@@ -222,14 +243,22 @@ int main(int argc, char* argv[]) {
     assert(window.articleProxy()->rowCount() == 1);
     window.articleProxy()->setFuzzySearch(true);
 
-    // Switch sources and confirm per-source filter restoration
+    // Switch sources and confirm per-source filter restoration + placeholders + empty labels
     window.setActiveSource(1);
     assert(window.activeSource() == 1);
     assert(window.filterEdit()->text().isEmpty());
+    assert(window.filterEdit()->placeholderText().contains("Miniflux", Qt::CaseInsensitive));
+    QApplication::processEvents();
+    assert(window.mfEmptyLabel()->isVisibleTo(window.mfEmptyLabel()->parentWidget()));
+    assert(window.mfEmptyLabel()->text().contains("Settings", Qt::CaseInsensitive));
     window.filterEdit()->setText("mf_query");
 
     window.setActiveSource(2);
     assert(window.activeSource() == 2);
+    assert(window.filterEdit()->placeholderText().contains("RSS", Qt::CaseInsensitive));
+    QApplication::processEvents();
+    assert(window.rssEmptyLabel()->isVisibleTo(window.rssEmptyLabel()->parentWidget()));
+    assert(window.rssEmptyLabel()->text().contains("Add Feed", Qt::CaseInsensitive));
 
     window.setActiveSource(0);
     assert(window.filterEdit()->text() == "^rust.*async$");
@@ -254,8 +283,6 @@ int main(int argc, char* argv[]) {
         assert(window.articleProxy()->index(2, ArticleTableModel::TitleColumn).data().toString() == "Mon Post");
 
         int prevChapters = window.chapterCount();
-        window.articleModel(0)->setRowsSelected({0, 1}, true);
-        assert(window.articleModel(0)->selectedCount() == 2);
         QPushButton* stageBtn = nullptr;
         for (auto* b : window.findChildren<QPushButton*>()) {
             if (b->text().startsWith("Stage")) {
@@ -263,7 +290,18 @@ int main(int argc, char* argv[]) {
                 break;
             }
         }
-        assert(stageBtn && stageBtn->isEnabled() && stageBtn->text() == "Stage → (2)");
+        assert(stageBtn);
+
+        // Highlighting 1 row without checking shows Stage (1) and enables button
+        window.articleView()->selectRow(0);
+        assert(window.articleModel(0)->selectedCount() == 0);
+        assert(stageBtn->isEnabled() && stageBtn->text() == "Stage (1)");
+        window.articleView()->clearSelection();
+        assert(!stageBtn->isEnabled() && stageBtn->text() == "Stage (0)");
+
+        window.articleModel(0)->setRowsSelected({0, 1}, true);
+        assert(window.articleModel(0)->selectedCount() == 2);
+        assert(stageBtn->isEnabled() && stageBtn->text() == "Stage (2)");
         stageBtn->click();
 
         QElapsedTimer timer;
@@ -275,7 +313,7 @@ int main(int argc, char* argv[]) {
         }
         assert(window.articleModel(0)->selectedCount() == 0);
         assert(window.chapterCount() == prevChapters + 2);
-        assert(stageBtn->text() == "Stage → (0)");
+        assert(stageBtn->text() == "Stage (0)");
     }
 
     // ── KMail Folder Tree, Pinned Group & Visibility Dialog ───────────────
@@ -370,10 +408,46 @@ int main(int argc, char* argv[]) {
     window.reloadKMailFolders();
     assert(kmailTree->topLevelItemCount() == 3); // Pinned + Local Folders + IMAP (me)
 
-    // ── SettingsDialog Instantiation ─────────────────────────────────────
+    // ── SettingsDialog Instantiation & Stub Controls ──────────────────────
     {
         SettingsDialog dlg(config, db, fetcher, testFolders, &window);
         QApplication::processEvents();
+        QCheckBox* stubCheck = nullptr;
+        for (auto* cb : dlg.findChildren<QCheckBox*>()) {
+            if (cb->text().contains("stub", Qt::CaseInsensitive)) {
+                stubCheck = cb;
+                break;
+            }
+        }
+        assert(stubCheck);
+        QSpinBox* thresholdSpin = nullptr;
+        for (auto* sb : dlg.findChildren<QSpinBox*>()) {
+            if (sb->maximum() == 1000000) {
+                thresholdSpin = sb;
+                break;
+            }
+        }
+        assert(thresholdSpin);
+        stubCheck->setChecked(false);
+        assert(!thresholdSpin->isEnabled());
+        stubCheck->setChecked(true);
+        assert(thresholdSpin->isEnabled());
+    }
+
+    // ── UI State Persistence Across MainWindow Instances ──────────────────
+    window.queueToggleButton()->click(); // collapse queue pane
+    QApplication::processEvents();
+    assert(!window.queuePane()->isVisible());
+    window.close();
+    QApplication::processEvents();
+
+    {
+        MainWindow window2(config, db, fetcher, rssFetcher, mfFetcher, htmlExtractor);
+        window2.show();
+        QApplication::processEvents();
+        assert(!window2.queuePane()->isVisible());
+        assert(!window2.queueToggleButton()->isChecked());
+        window2.close();
     }
 
     std::cout << "✓ All Qt Widgets workspace tests passed!\n";
